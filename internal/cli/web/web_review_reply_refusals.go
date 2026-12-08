@@ -34,6 +34,7 @@ func webReviewDefiniteRefusal(err error) (*webcore.APIError, bool) {
 
 const (
 	inspectReviewDraft         = "Inspect the thread and its draft with asc web review threads --app APP_ID --drafts."
+	sendSavedReviewDraft       = " To send that saved draft once the thread accepts replies, use asc web review reply --thread-id THREAD_ID --draft-id DRAFT_ID --confirm."
 	discardVerifiedReviewDraft = " If that exact unsent draft is safe to discard, delete it with `asc web review drafts delete --app APP_ID --thread-id THREAD_ID --draft-id DRAFT_ID --confirm`."
 )
 
@@ -49,12 +50,12 @@ func webReviewReplyDraftCreateError(ctx context.Context, client *webcore.Client,
 	if !ok || apiErr.Status != http.StatusConflict || !slices.Contains(apiErr.AllCodes(), resolutionCenterDraftExistsCode) {
 		return webReviewMutationError(err, "web review reply")
 	}
-	hint := "App Store Connect keeps one unsent draft per thread. " + inspectReviewDraft + discardVerifiedReviewDraft
+	hint := "App Store Connect keeps one unsent draft per thread. " + inspectReviewDraft + sendSavedReviewDraft + discardVerifiedReviewDraft
 	existing, readErr := client.GetResolutionCenterDraftMessage(ctx, threadID, false)
 	if readErr != nil || existing == nil || strings.TrimSpace(existing.ID) == "" {
 		return shared.WithJSONRecoveryHint(&shared.HintedError{
 			Err:  fmt.Errorf("web review reply failed: thread %q already has an unsent draft; nothing was sent: %w", threadID, err),
-			Hint: "App Store Connect keeps one unsent draft per thread. Find its draft ID with `asc web review threads --app APP_ID --drafts`, delete it with `asc web review drafts delete --app APP_ID --thread-id THREAD_ID --draft-id DRAFT_ID --confirm`, then reply again.",
+			Hint: "App Store Connect keeps one unsent draft per thread. Inspect its draft ID with `asc web review threads --app APP_ID --drafts`. To send it as saved, use `asc web review reply --thread-id THREAD_ID --draft-id DRAFT_ID --confirm`. To discard it, delete it with `asc web review drafts delete --app APP_ID --thread-id THREAD_ID --draft-id DRAFT_ID --confirm`, then reply again.",
 		}, hint)
 	}
 	draftID := strings.TrimSpace(existing.ID)
@@ -64,8 +65,8 @@ func webReviewReplyDraftCreateError(ctx context.Context, client *webcore.Client,
 	}
 	return shared.WithJSONRecoveryHint(&shared.HintedError{
 		Err: fmt.Errorf("web review reply failed: thread %q already has unsent draft %q%s; nothing was sent: %w", threadID, draftID, created, err),
-		Hint: fmt.Sprintf("App Store Connect keeps one unsent draft per thread, and a reply needs a new one. Read the draft with `asc web review threads --app APP_ID --drafts`. If it is not needed, delete it with `%s`, then reply again.",
-			webReviewDraftDeleteCommand(threadID, draftID)),
+		Hint: fmt.Sprintf("App Store Connect keeps one unsent draft per thread. Read it with `asc web review threads --app APP_ID --drafts`. To send it as saved, use `asc web review reply --thread-id %q --draft-id %q --confirm`. To discard it, use `%s`, then reply again.",
+			threadID, draftID, webReviewDraftDeleteCommand(threadID, draftID)),
 	}, hint)
 }
 
@@ -83,18 +84,18 @@ func webReviewReplySendError(threadID, draftID string, err error) error {
 	apiErr, ok := webReviewDefiniteRefusal(err)
 	if !ok {
 		return shared.WithJSONRecoveryHint(
-			fmt.Errorf("web review reply failed: draft %s was created but send outcome is unknown; do not retry automatically: %w", draftID, err),
+			fmt.Errorf("web review reply failed: send outcome is unknown for draft %s; do not retry automatically: %w", draftID, err),
 			uncertainReviewReplyJSONRecovery,
 		)
 	}
 	refusal := fmt.Errorf("web review reply failed: Apple refused to send draft %s, so the reply was not sent and the draft stays unsent on thread %q: %w", draftID, threadID, err)
-	deleteDraft := fmt.Sprintf("Delete the unsent draft with `%s` before replying again.", webReviewDraftDeleteCommand(threadID, draftID))
+	useDraft := fmt.Sprintf("Inspect the saved draft. When the thread accepts replies, send it using `asc web review reply --thread-id %q --draft-id %q --confirm`. If you want to discard it, use `%s`.", threadID, draftID, webReviewDraftDeleteCommand(threadID, draftID))
 	if apiErr.Status == http.StatusConflict && slices.Contains(apiErr.AllCodes(), resolutionCenterStateErrorCode) {
 		return shared.WithJSONRecoveryHint(&shared.HintedError{
 			Err: refusal,
 			Hint: "Apple answers STATE_ERROR when the thread does not take a reply in its current state, for example after the rejected submission was resubmitted and is waiting for review. Check the submission with `asc review status --app APP_ID`; while it is in review, put what App Review needs to know in the review notes (`asc review details-update`) instead. " +
-				deleteDraft,
-		}, "The reply was not sent. Check whether the submission takes replies with asc review status --app APP_ID. "+inspectReviewDraft+discardVerifiedReviewDraft)
+				useDraft,
+		}, "The reply was not sent. Check whether the submission takes replies with asc review status --app APP_ID. "+inspectReviewDraft+sendSavedReviewDraft+discardVerifiedReviewDraft)
 	}
-	return shared.WithJSONRecoveryHint(&shared.HintedError{Err: refusal, Hint: deleteDraft}, "The reply was not sent. "+inspectReviewDraft+discardVerifiedReviewDraft)
+	return shared.WithJSONRecoveryHint(&shared.HintedError{Err: refusal, Hint: useDraft}, "The reply was not sent. "+inspectReviewDraft+sendSavedReviewDraft+discardVerifiedReviewDraft)
 }

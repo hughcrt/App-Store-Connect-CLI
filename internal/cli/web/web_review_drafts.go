@@ -7,13 +7,13 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
 
 	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/asc"
 	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/cli/shared"
-	"github.com/rudrankriyam/App-Store-Connect-CLI/internal/validation"
 	webcore "github.com/rudrankriyam/App-Store-Connect-CLI/internal/web"
 )
 
@@ -24,12 +24,12 @@ const webReviewDraftBodyMaxBytes int64 = 1 << 20
 // ENTITY_ERROR.ATTRIBUTE.INVALID that does not name the limit.
 const resolutionCenterMessageMaxCharacters = 4000
 
-// validateResolutionCenterMessageLength refuses a body App Store Connect
-// would reject for its length. It counts like the App Review notes check:
-// characters rather than bytes, and a CRLF line break once, so it never
-// refuses a body App Store Connect would accept under another counting rule.
+// The web editor measures JavaScript string length in UTF-16 code units.
 func validateResolutionCenterMessageLength(d *shared.Deps, flagName, body string) error {
-	length := validation.ReviewNotesLength(body)
+	length := 0
+	for _, r := range body {
+		length += utf16.RuneLen(r)
+	}
 	if length <= resolutionCenterMessageMaxCharacters {
 		return nil
 	}
@@ -63,20 +63,22 @@ func newWebReviewDraftsCommand(d *shared.Deps) *ffcli.Command {
 		LongHelp: `WEB SESSION WORKFLOWS
 
 Create, update, or delete the unsent draft that belongs to one App Store
-Connect Resolution Center thread. These commands never send a message and do
-not support attachments. Use "asc web review threads --app APP_ID --drafts" to
+Connect Resolution Center thread. Add files with repeatable --attachment on
+create or update. These commands leave the draft unsent. Use "asc web review threads --app APP_ID --drafts" to
 inspect the current draft before choosing an operation.
 
 Subcommands:
   create  Create one unsent draft
-  update  Replace the body of one existing unsent draft
+  update  Edit the body or attach files to one existing unsent draft
   delete  Delete one existing unsent draft
+  remove-attachment  Remove one file from an existing unsent draft
 
 `,
 	},
 		newWebReviewDraftCreateCommand(d),
 		newWebReviewDraftUpdateCommand(d),
 		newWebReviewDraftDeleteCommand(d),
+		newWebReviewRemoveAttachmentCommand(d),
 	)
 }
 
@@ -87,13 +89,15 @@ func newWebReviewDraftCreateCommand(d *shared.Deps) *ffcli.Command {
 	threadID := fs.String("thread-id", "", "Resolution Center thread ID")
 	message := fs.String("message", "", "Draft message body, at most 4,000 characters")
 	bodyFile := fs.String("body-file", "", "Read the draft message body from a regular file (outside the working directory is deprecated)")
+	paths := bindWebReviewAttachmentFlags(fs)
+	dryRun := fs.Bool("dry-run", false, "Validate the files and draft selection without writing to Apple")
 	confirm := fs.Bool("confirm", false, "Confirm creating the unsent draft")
 	authFlags := bindWebSessionFlags(fs)
 	output := d.BindOutputFlags(fs)
 
 	return &ffcli.Command{
 		Name:       "create",
-		ShortUsage: "asc web review drafts create --app APP_ID --thread-id THREAD_ID (--message MESSAGE | --body-file FILE) --confirm [flags]",
+		ShortUsage: "asc web review drafts create --app APP_ID --thread-id THREAD_ID (--message MESSAGE | --body-file FILE) [--attachment FILE] [--dry-run | --confirm] [flags]",
 		ShortHelp:  "Create an unsent Resolution Center draft.",
 		LongHelp: `Create one unsent draft on an app-scoped Resolution Center thread.
 
@@ -101,8 +105,9 @@ Exactly one of --message or --body-file is required. A --body-file must be a
 regular file without symlinks. Files outside the working directory remain
 supported with a deprecation warning; copy them into the project directory or
 use --message before a future release refuses them. The body is preserved
-verbatim after blank-body validation. --confirm is required; this command does
-not send the draft or support attachments.
+verbatim after blank-body validation. Supply --attachment once per file.
+--dry-run verifies local files and the draft selection. --confirm applies the
+changes and verifies the attachments on the unsent draft.
 
 Example:
   asc web review drafts create --app "APP_ID" --thread-id "THREAD_ID" --message "We updated the demo account." --confirm`,
@@ -116,14 +121,20 @@ Example:
 			if err != nil {
 				return err
 			}
-			if err := d.RequireConfirm(*confirm); err != nil {
+			if err := d.RequireConfirmUnlessDryRun(*dryRun, *confirm); err != nil {
 				return err
 			}
 			body, err := readWebReviewDraftBody(d, fs, *message, *bodyFile)
 			if err != nil {
 				return err
 			}
+			files, err := openWebReviewAttachments(d, *paths)
+			if err != nil {
+				return err
+			}
+			defer files.close()
 			return executeWebReviewDraftMutation(ctx, d, authFlags, output, webReviewDraftMutation{
+				Attachments: files, DryRun: *dryRun,
 				Action:   "created",
 				AppID:    app,
 				ThreadID: thread,
@@ -141,13 +152,15 @@ func newWebReviewDraftUpdateCommand(d *shared.Deps) *ffcli.Command {
 	draftID := fs.String("draft-id", "", "Resolution Center draft message ID (defaults to the thread's one unsent draft)")
 	message := fs.String("message", "", "Draft message body, at most 4,000 characters")
 	bodyFile := fs.String("body-file", "", "Read the draft message body from a regular file (outside the working directory is deprecated)")
+	paths := bindWebReviewAttachmentFlags(fs)
+	dryRun := fs.Bool("dry-run", false, "Validate the files and draft selection without writing to Apple")
 	confirm := fs.Bool("confirm", false, "Confirm updating the unsent draft")
 	authFlags := bindWebSessionFlags(fs)
 	output := d.BindOutputFlags(fs)
 
 	return &ffcli.Command{
 		Name:       "update",
-		ShortUsage: "asc web review drafts update --app APP_ID --thread-id THREAD_ID [--draft-id DRAFT_ID] (--message MESSAGE | --body-file FILE) --confirm [flags]",
+		ShortUsage: "asc web review drafts update --app APP_ID --thread-id THREAD_ID [--draft-id DRAFT_ID] [--message MESSAGE | --body-file FILE] [--attachment FILE] [--dry-run | --confirm] [flags]",
 		ShortHelp:  "Update an unsent Resolution Center draft.",
 		LongHelp: `Replace the body of one existing unsent draft on an app-scoped
 Resolution Center thread.
@@ -155,12 +168,14 @@ Resolution Center thread.
 A thread holds at most one unsent draft. --draft-id defaults to that draft;
 when given, it must match it.
 
-Exactly one of --message or --body-file is required. A --body-file must be a
+Supply --message or --body-file to replace the body. An attachment-only
+update preserves the existing body. A --body-file must be a
 regular file without symlinks. Files outside the working directory remain
 supported with a deprecation warning; copy them into the project directory or
 use --message before a future release refuses them. The body is preserved
-verbatim after blank-body validation. --confirm is required; this command does
-not send the draft or support attachments.
+verbatim after blank-body validation. Supply --attachment once per file.
+--dry-run verifies local files and the draft selection. --confirm applies the
+changes and verifies the attachments on the unsent draft.
 
 Example:
   asc web review drafts update --app "APP_ID" --thread-id "THREAD_ID" --draft-id "DRAFT_ID" --message "The updated demo account is ready." --confirm`,
@@ -178,19 +193,30 @@ Example:
 			if shared.FlagProvided(fs, "draft-id") && resolvedDraftID == "" {
 				return d.UsageError("--draft-id must not be empty")
 			}
-			if err := d.RequireConfirm(*confirm); err != nil {
+			if err := d.RequireConfirmUnlessDryRun(*dryRun, *confirm); err != nil {
 				return err
 			}
-			body, err := readWebReviewDraftBody(d, fs, *message, *bodyFile)
+			attachmentOnly := len(*paths) != 0 && !shared.FlagProvided(fs, "message") && !shared.FlagProvided(fs, "body-file")
+			var body string
+			if !attachmentOnly {
+				body, err = readWebReviewDraftBody(d, fs, *message, *bodyFile)
+				if err != nil {
+					return err
+				}
+			}
+			files, err := openWebReviewAttachments(d, *paths)
 			if err != nil {
 				return err
 			}
+			defer files.close()
 			return executeWebReviewDraftMutation(ctx, d, authFlags, output, webReviewDraftMutation{
-				Action:   "updated",
-				AppID:    app,
-				ThreadID: thread,
-				DraftID:  resolvedDraftID,
-				Body:     body,
+				Attachments: files, DryRun: *dryRun,
+				PreserveBody: attachmentOnly,
+				Action:       "updated",
+				AppID:        app,
+				ThreadID:     thread,
+				DraftID:      resolvedDraftID,
+				Body:         body,
 			})
 		},
 	}
@@ -212,8 +238,8 @@ func newWebReviewDraftDeleteCommand(d *shared.Deps) *ffcli.Command {
 		ShortHelp:  "Delete an unsent Resolution Center draft.",
 		LongHelp: `Delete one existing unsent draft from an app-scoped Resolution
 Center thread. --draft-id defaults to the thread's one unsent draft; when
-given, it must match it. --confirm is required. This command never sends a
-message and does not support attachments.
+given, it must match it. --confirm is required. Deleting the draft discards its
+staged attachments.
 
 Example:
   asc web review drafts delete --app "APP_ID" --thread-id "THREAD_ID" --draft-id "DRAFT_ID" --confirm`,
@@ -245,11 +271,15 @@ Example:
 }
 
 type webReviewDraftMutation struct {
-	Action   string
-	AppID    string
-	ThreadID string
-	DraftID  string
-	Body     string
+	ExistingAttachmentIDs []string
+	Attachments           webReviewAttachments
+	DryRun                bool
+	PreserveBody          bool
+	Action                string
+	AppID                 string
+	ThreadID              string
+	DraftID               string
+	Body                  string
 }
 
 func validateWebReviewDraftOutput(d *shared.Deps, output shared.OutputFlags) error {
@@ -332,9 +362,24 @@ func executeWebReviewDraftMutation(ctx context.Context, d *shared.Deps, authFlag
 		return withWebAuthHint(err, "web review drafts "+operation)
 	}
 	client := newWebClientFn(session)
+	if len(mutation.Attachments) != 0 {
+		var stopUpload context.CancelFunc
+		requestCtx, stopUpload = mutation.Attachments.requestContext(ctx, d)
+		defer stopUpload()
+	}
 
 	if err := preflightWebReviewDraftMutation(requestCtx, client, &mutation); err != nil {
 		return err
+	}
+
+	result := &asc.WebReviewDraftResult{
+		AppID: mutation.AppID, ThreadID: mutation.ThreadID, DraftID: mutation.DraftID,
+		Action: mutation.Action, AttachmentCount: len(mutation.Attachments),
+	}
+	if mutation.DryRun {
+		result.Action = operation
+		result.DryRun = true
+		return d.PrintOutput(result, *output.Output, *output.Pretty)
 	}
 
 	var draft *webcore.ResolutionCenterDraftMessage
@@ -346,6 +391,9 @@ func executeWebReviewDraftMutation(ctx context.Context, d *shared.Deps, authFlag
 			return err
 		})
 	case "updated":
+		if mutation.PreserveBody {
+			break // Existing ownership and draft identity were checked by preflight.
+		}
 		err = withWebSpinnerWith(d, "Updating Resolution Center draft", func() error {
 			var err error
 			draft, err = client.UpdateResolutionCenterDraftMessage(requestCtx, mutation.DraftID, mutation.Body)
@@ -362,7 +410,7 @@ func executeWebReviewDraftMutation(ctx context.Context, d *shared.Deps, authFlag
 		return webReviewMutationError(err, "web review drafts "+operation)
 	}
 
-	if mutation.Action == "created" || mutation.Action == "updated" {
+	if mutation.Action == "created" || (mutation.Action == "updated" && !mutation.PreserveBody) {
 		if draft == nil || strings.TrimSpace(draft.ID) == "" {
 			return fmt.Errorf("web review drafts %s failed: response returned no draft id; outcome may be ambiguous and must not be retried automatically", mutation.Action)
 		}
@@ -372,16 +420,15 @@ func executeWebReviewDraftMutation(ctx context.Context, d *shared.Deps, authFlag
 		mutation.DraftID = strings.TrimSpace(draft.ID)
 	}
 
-	verified, err := verifyWebReviewDraftMutation(requestCtx, client, mutation)
+	result.DraftID = mutation.DraftID
+	if len(mutation.Attachments) != 0 {
+		result.AttachmentIDs, err = stageWebReviewAttachments(requestCtx, d, client, mutation.ThreadID, mutation.DraftID, mutation.Body, mutation.Attachments, mutation.ExistingAttachmentIDs...)
+		result.Verified = err == nil
+	} else {
+		result.Verified, err = verifyWebReviewDraftMutation(requestCtx, client, mutation)
+	}
 	if err != nil {
 		return err
-	}
-	result := &asc.WebReviewDraftResult{
-		AppID:    mutation.AppID,
-		ThreadID: mutation.ThreadID,
-		DraftID:  mutation.DraftID,
-		Action:   mutation.Action,
-		Verified: verified,
 	}
 	if err := d.PrintOutput(result, *output.Output, *output.Pretty); err != nil {
 		return fmt.Errorf("web review drafts %s was verified, but receipt output failed; do not retry automatically: %w", operation, err)
@@ -453,6 +500,15 @@ func preflightWebReviewDraftMutation(ctx context.Context, client *webcore.Client
 				shared.DiagnosticResourceNotFound,
 				"--draft-id",
 			)
+		}
+		if len(mutation.Attachments) > 0 {
+			mutation.ExistingAttachmentIDs, err = webReviewExistingAttachmentIDs(existing)
+			if err != nil {
+				return err
+			}
+		}
+		if mutation.PreserveBody {
+			mutation.Body = existing.MessageBody
 		}
 		if mutation.DraftID == "" {
 			mutation.DraftID = strings.TrimSpace(existing.ID)

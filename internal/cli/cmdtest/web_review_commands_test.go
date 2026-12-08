@@ -16,6 +16,7 @@ func TestWebReviewCommandsAreRegisteredAndLegacyRemoved(t *testing.T) {
 		// resolution center thread on an app, not the removed
 		// submission-oriented listing.
 		{"web", "review", "threads"},
+		{"web", "review", "drafts", "remove-attachment"},
 	} {
 		if sub := findSubcommand(root, path...); sub == nil {
 			t.Fatalf("expected command %q to be registered", strings.Join(path, " "))
@@ -41,6 +42,9 @@ func TestWebReviewCommandsRejectInvalidFlagsWithUsageExit(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
+		{name: "sending a saved draft requires confirmation", args: []string{"web", "review", "reply", "--thread-id", "one", "--draft-id", "saved"}, wantErr: "--confirm is required"},
+		{name: "saved send rejects additional local files", args: []string{"web", "review", "reply", "--thread-id", "one", "--draft-id", "saved", "--attachment", "proof.png", "--confirm"}, wantErr: "use drafts update"},
+		{name: "removing a staged file requires its exact IDs", args: []string{"web", "review", "drafts", "remove-attachment", "--app", "123", "--thread-id", "one", "--confirm"}, wantErr: "--draft-id and --attachment-id are required"},
 		{name: "list requires app", args: []string{"web", "review", "list"}, wantErr: "--app is required"},
 		{name: "list rejects unknown state", args: []string{"web", "review", "list", "--app", "123456789", "--state", "UNRESOLVED_ISSUES,NOT_A_REAL_STATE"}, wantErr: "unsupported value"},
 		{name: "show requires app", args: []string{"web", "review", "show"}, wantErr: "--app is required"},

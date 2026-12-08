@@ -2,6 +2,8 @@ package shared
 
 import (
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -22,5 +24,28 @@ func (m *MultiStringFlag) Set(value string) error {
 		return fmt.Errorf("value cannot be empty")
 	}
 	*m = append(*m, trimmed)
+	return nil
+}
+
+// RepeatablePathFlag preserves the operator's exact file names, including
+// whitespace. Distinct file names must not be collapsed into one another.
+type RepeatablePathFlag []string
+
+func (p *RepeatablePathFlag) String() string {
+	return (*MultiStringFlag)(p).String()
+}
+
+func (p *RepeatablePathFlag) Set(value string) error {
+	if value == "" {
+		return fmt.Errorf("path cannot be empty")
+	}
+	if runtime.GOOS == "windows" {
+		for _, part := range strings.Split(filepath.ToSlash(value), "/") {
+			if part != "." && part != ".." && strings.TrimRight(part, " .") != part {
+				return fmt.Errorf("Windows cannot select this path unambiguously: %q", value)
+			}
+		}
+	}
+	*p = append(*p, value)
 	return nil
 }

@@ -448,7 +448,7 @@ func TestWebReviewReplyExplainsAppleRefusals(t *testing.T) {
 				{method: http.MethodPost, path: draftPath, status: http.StatusCreated, body: webReviewDraftResponse("draft-1", "Reply body")},
 				{method: http.MethodPost, path: sendPath, status: http.StatusInternalServerError, body: `{"errors":[{"status":"500","code":"UNEXPECTED_ERROR"}]}`},
 			},
-			wantErr:   []string{"draft draft-1 was created but send outcome is unknown", "do not retry automatically"},
+			wantErr:   []string{"send outcome is unknown for draft draft-1", "do not retry automatically"},
 			rejectErr: []string{"was not sent"},
 		},
 		{

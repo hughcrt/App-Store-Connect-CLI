@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -1029,40 +1030,40 @@ func newWebReviewReplyCommand(d *shared.Deps) *ffcli.Command {
 	threadID := fs.String("thread-id", "", "Resolution Center thread ID")
 	message := fs.String("message", "", "Reply message body, at most 4,000 characters")
 	bodyFile := fs.String("body-file", "", "Read the reply message body from a regular file (outside the working directory is deprecated)")
+	draftID := fs.String("draft-id", "", "Send the current saved draft with this exact ID")
+	attachmentPaths := bindWebReviewAttachmentFlags(fs)
 	confirm := fs.Bool("confirm", false, "Confirm sending the reply")
 	authFlags := bindWebSessionFlags(fs)
 	output := d.BindOutputFlags(fs)
 
 	return &ffcli.Command{
 		Name:       "reply",
-		ShortUsage: "asc web review reply [--app APP_ID] --thread-id THREAD_ID (--message MESSAGE | --body-file FILE) --confirm [flags]",
+		ShortUsage: "asc web review reply [--app APP_ID] --thread-id THREAD_ID (--message MESSAGE | --body-file FILE | --draft-id DRAFT_ID) [--attachment FILE] --confirm [flags]",
 		ShortHelp:  "Send a Resolution Center reply.",
 		LongHelp: `WEB SESSION WORKFLOWS
 
 Send one reply to an App Store Connect Resolution Center thread through the
-Apple web-session API. The command creates one draft, sends it,
-and re-reads the thread to verify the created message. It never retries a send
-automatically because a failed response can follow a successful Apple write.
+Apple web-session API. Use --message or --body-file for a new reply. Repeat
+--attachment to include multiple files. The command stages the files on the
+draft and verifies their delivery state before sending. A failed upload leaves
+the draft on the thread for inspection with "asc web review threads --drafts".
 
-Exactly one of --message or --body-file is required; the body is sent
-verbatim. A --body-file must be a regular file without symlinks. Files outside
-the working directory remain supported with a deprecation warning; copy them
-into the project directory or use --message before a future release refuses
-them. With --app, the thread must belong to that app, as with
-"asc web review drafts".
+Use --draft-id to send a saved draft exactly as it stands. To change it first,
+use "asc web review drafts update". With --app, the thread must belong to that
+app. Apple keeps one unsent draft per thread.
 
-A thread holds one unsent draft, so the reply fails while the thread already
-has one; "asc web review threads --app APP_ID --drafts" shows it. When Apple
-refuses the send, nothing is posted and the created draft stays on the thread.
+A --body-file supplies the message text verbatim. It must be a regular file
+without symlinks. Files outside the working directory remain supported for
+--body-file with a deprecation warning.
 
-Attachments are not supported by this command until Apple's attachment write
-contract is captured. The message body is never printed in the receipt or
-errors.
+After sending, the command verifies the message ID and expected attachment IDs
+on the thread. It never retries a send automatically.
 
 Examples:
   asc web review reply --thread-id "THREAD_ID" --message "We updated the demo account." --confirm
   asc web review reply --thread-id "THREAD_ID" --message "Please retry." --confirm --output json
-  asc web review reply --app "APP_ID" --thread-id "THREAD_ID" --body-file "./reply.txt" --confirm`,
+  asc web review reply --app "APP_ID" --thread-id "THREAD_ID" --body-file "./reply.txt" --attachment "./demo.png" --confirm
+  asc web review reply --app "APP_ID" --thread-id "THREAD_ID" --draft-id "DRAFT_ID" --confirm`,
 		FlagSet:   fs,
 		UsageFunc: d.DefaultUsageFunc,
 		Exec: func(ctx context.Context, args []string) error {
@@ -1077,13 +1078,27 @@ Examples:
 			if shared.FlagProvided(fs, "app") && trimmedAppID == "" {
 				return d.UsageError("--app must not be empty")
 			}
-			messageBody, err := readWebReviewDraftBody(d, fs, *message, *bodyFile)
+			var messageBody string
+			savedID := strings.TrimSpace(*draftID)
+			if shared.FlagProvided(fs, "draft-id") {
+				if savedID == "" {
+					return d.UsageError("--draft-id must not be empty")
+				}
+				if shared.FlagProvided(fs, "message") || shared.FlagProvided(fs, "body-file") || len(*attachmentPaths) > 0 {
+					return d.UsageError("--draft-id sends a saved draft unchanged; use drafts update to edit it first")
+				}
+			} else {
+				var err error
+				messageBody, err = readWebReviewDraftBody(d, fs, *message, *bodyFile)
+				if err != nil {
+					return err
+				}
+			}
+			files, err := openWebReviewAttachments(d, *attachmentPaths)
 			if err != nil {
 				return err
 			}
-			if err := validateResolutionCenterMessageLength(d, "--message", messageBody); err != nil {
-				return err
-			}
+			defer files.close()
 			if err := d.RequireConfirm(*confirm); err != nil {
 				return err
 			}
@@ -1093,6 +1108,11 @@ Examples:
 			if err != nil {
 				return err
 			}
+			if len(files) > 0 {
+				var cancelUpload context.CancelFunc
+				requestCtx, cancelUpload = files.requestContext(ctx, d)
+				defer cancelUpload()
+			}
 			client := newWebClientFn(session)
 			if trimmedAppID != "" {
 				if err := requireWebReviewThreadUnderApp(requestCtx, client, "web review reply", trimmedAppID, trimmedThreadID); err != nil {
@@ -1101,16 +1121,48 @@ Examples:
 			}
 
 			var draft *webcore.ResolutionCenterDraftMessage
-			err = withWebSpinnerWith(d, "Creating Resolution Center reply draft", func() error {
-				var err error
-				draft, err = client.CreateResolutionCenterDraftMessage(requestCtx, trimmedThreadID, messageBody)
-				return err
-			})
-			if err != nil {
-				return webReviewReplyDraftCreateError(requestCtx, client, trimmedThreadID, err)
-			}
-			if draft == nil || strings.TrimSpace(draft.ID) == "" {
-				return fmt.Errorf("web review reply failed: draft create returned no draft id; send was not attempted")
+			var attachmentIDs []string
+			if savedID != "" {
+				draft, err = client.GetResolutionCenterDraftMessage(requestCtx, trimmedThreadID, false)
+				if err != nil {
+					return withWebAuthHint(err, "web review reply")
+				}
+				if draft == nil || draft.ID != savedID {
+					return fmt.Errorf("web review reply: thread %q has no current draft with ID %q", trimmedThreadID, savedID)
+				}
+				if strings.TrimSpace(draft.MessageBody) == "" {
+					return fmt.Errorf("web review reply: add a message to draft %q before sending", savedID)
+				}
+				if err := validateResolutionCenterMessageLength(d, "saved draft", draft.MessageBody); err != nil {
+					return err
+				}
+				attachmentIDs, err = webReviewExistingAttachmentIDs(draft)
+				if err != nil {
+					return err
+				}
+				for _, attachment := range draft.Attachments {
+					if !webReviewAttachmentReady(attachment) {
+						return fmt.Errorf("web review reply: attachment %q on draft %q is not ready to send", attachment.AttachmentID, savedID)
+					}
+				}
+			} else {
+				err = withWebSpinnerWith(d, "Creating Resolution Center reply draft", func() error {
+					var err error
+					draft, err = client.CreateResolutionCenterDraftMessage(requestCtx, trimmedThreadID, messageBody)
+					return err
+				})
+				if err != nil {
+					return webReviewReplyDraftCreateError(requestCtx, client, trimmedThreadID, err)
+				}
+				if draft == nil || strings.TrimSpace(draft.ID) == "" {
+					return fmt.Errorf("web review reply failed: draft create returned no draft id; send was not attempted")
+				}
+				if len(files) > 0 {
+					attachmentIDs, err = stageWebReviewAttachments(requestCtx, d, client, trimmedThreadID, draft.ID, messageBody, files)
+					if err != nil {
+						return err
+					}
+				}
 			}
 
 			var sent *webcore.ResolutionCenterMessage
@@ -1133,6 +1185,9 @@ Examples:
 			verified := false
 			for _, candidate := range messages {
 				if strings.TrimSpace(candidate.ID) == strings.TrimSpace(sent.ID) {
+					if (savedID != "" || len(files) > 0) && !sameReviewAttachmentIDs(candidate.AttachmentIDs, attachmentIDs) {
+						return shared.WithJSONRecoveryHint(fmt.Errorf("web review reply: message %s was sent but its attachment IDs did not match the draft; do not retry automatically", sent.ID), acceptedReviewReplyJSONRecovery)
+					}
 					verified = true
 					break
 				}
@@ -1142,10 +1197,11 @@ Examples:
 			}
 
 			result := &asc.WebReviewReplyResult{
-				ThreadID:  trimmedThreadID,
-				DraftID:   strings.TrimSpace(draft.ID),
-				MessageID: strings.TrimSpace(sent.ID),
-				Verified:  true,
+				ThreadID:      trimmedThreadID,
+				DraftID:       strings.TrimSpace(draft.ID),
+				MessageID:     strings.TrimSpace(sent.ID),
+				AttachmentIDs: attachmentIDs,
+				Verified:      true,
 			}
 			if err := d.PrintOutput(result, *output.Output, *output.Pretty); err != nil {
 				return shared.WithJSONRecoveryHint(fmt.Errorf("web review reply message %s was sent and verified, but receipt output failed; do not retry automatically: %w", result.MessageID, err),
@@ -1154,6 +1210,11 @@ Examples:
 			return nil
 		},
 	}
+}
+
+// Apple can return the same attachment relationships in a different order.
+func sameReviewAttachmentIDs(left, right []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(left)), slices.Sorted(slices.Values(right)))
 }
 
 // reviewPublicAPIAppArg renders the app for a suggested App Store Connect API

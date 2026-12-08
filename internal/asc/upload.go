@@ -33,9 +33,10 @@ const (
 
 // UploadOptions configure how upload operations are executed.
 type UploadOptions struct {
-	Concurrency int
-	Client      *http.Client
-	RetryOpts   RetryOptions
+	Concurrency      int
+	Client           *http.Client
+	RetryOpts        RetryOptions
+	allowEmptySource bool
 }
 
 // UploadOption configures upload options.
@@ -44,6 +45,12 @@ type UploadOption func(*UploadOptions)
 type uploadTask struct {
 	index int
 	op    UploadOperation
+}
+
+// WithEmptyUploadSource allows an explicit zero-byte operation on an empty
+// source, as requested by the App Review attachment uploader.
+func WithEmptyUploadSource() UploadOption {
+	return func(opts *UploadOptions) { opts.allowEmptySource = true }
 }
 
 // WithUploadConcurrency sets the number of concurrent upload workers.
@@ -163,7 +170,7 @@ func ExecuteUploadOperationsFromFile(ctx context.Context, file *os.File, operati
 		if op.Offset < 0 {
 			return fmt.Errorf("upload operation %d has negative offset", i)
 		}
-		if op.Length <= 0 {
+		if op.Length < 0 || (op.Length == 0 && !(size == 0 && uploadOpts.allowEmptySource)) {
 			return fmt.Errorf("upload operation %d has non-positive length", i)
 		}
 		if op.Offset > size || op.Length > size-op.Offset {
@@ -272,7 +279,10 @@ func executeUploadOperation(ctx context.Context, file *os.File, task uploadTask,
 		if err := readonly.Check(requestCtx, method, readonly.Target(task.op.URL)); err != nil {
 			return struct{}{}, err
 		}
-		reader := io.NewSectionReader(file, task.op.Offset, task.op.Length)
+		var reader io.Reader = http.NoBody
+		if task.op.Length > 0 {
+			reader = io.NewSectionReader(file, task.op.Offset, task.op.Length)
+		}
 		req, err := http.NewRequestWithContext(requestCtx, method, task.op.URL, reader)
 		if err != nil {
 			return struct{}{}, newSanitizedUploadError("create upload request", task.op.URL, err)

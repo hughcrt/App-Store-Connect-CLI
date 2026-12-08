@@ -204,7 +204,7 @@ func IsRepeatableFlag(f *flag.Flag) bool {
 		return false
 	}
 	switch f.Value.(type) {
-	case *MultiStringFlag, *repeatableResourceIDValue:
+	case *MultiStringFlag, *RepeatablePathFlag, *repeatableResourceIDValue:
 		return true
 	default:
 		return false

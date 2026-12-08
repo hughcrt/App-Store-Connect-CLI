@@ -28,10 +28,10 @@ func TestWebReviewDraftsCommandExposesCRUD(t *testing.T) {
 	if command.Name != "drafts" {
 		t.Fatalf("command name = %q, want drafts", command.Name)
 	}
-	if len(command.Subcommands) != 3 {
-		t.Fatalf("subcommand count = %d, want 3", len(command.Subcommands))
+	if len(command.Subcommands) != 4 {
+		t.Fatalf("subcommand count = %d, want 4", len(command.Subcommands))
 	}
-	want := []string{"create", "update", "delete"}
+	want := []string{"create", "update", "delete", "remove-attachment"}
 	for index, subcommand := range command.Subcommands {
 		if subcommand.Name != want[index] {
 			t.Fatalf("subcommand %d = %q, want %q", index, subcommand.Name, want[index])
@@ -129,6 +129,8 @@ func webReviewDraftCommand(t *testing.T, commandName string, args ...string) (*f
 		command = newWebReviewDraftUpdateCommand(d)
 	case "delete":
 		command = newWebReviewDraftDeleteCommand(d)
+	case "remove-attachment":
+		command = newWebReviewRemoveAttachmentCommand(d)
 	default:
 		t.Fatalf("unsupported draft command %q", commandName)
 	}
@@ -506,6 +508,12 @@ func TestWebReviewMessageLengthLimit(t *testing.T) {
 			command: newWebReviewReplyCommand,
 			args:    []string{"--thread-id", "thread-1", "--message", tooLong, "--confirm"},
 			want:    "--message is 4,001 characters; a Resolution Center message holds at most 4,000. Remove at least 1 character.",
+		},
+		{
+			name:    "reply counts emoji like the web editor",
+			command: newWebReviewReplyCommand,
+			args:    []string{"--thread-id", "thread-1", "--message", strings.Repeat("😀", 2000) + "x", "--confirm"},
+			want:    "--message is 4,001 characters",
 		},
 		{
 			name:    "drafts create --body-file",

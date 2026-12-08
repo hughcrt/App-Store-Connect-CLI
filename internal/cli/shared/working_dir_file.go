@@ -18,6 +18,16 @@ import (
 // descriptors retain their original opening semantics. Read errors
 // retain their causes for the caller's existing error classification.
 func (d *Deps) OpenMessageFile(flagName, hint, path string, followSymlinks bool) (*os.File, error) {
+	return d.openInputFile(flagName, hint, path, followSymlinks)
+}
+
+// OpenRegularFile opens an operator-selected regular input through rootfs.
+// Absolute paths are supported and symlinks are refused.
+func (d *Deps) OpenRegularFile(flagName, path string) (*os.File, error) {
+	return d.openInputFile(flagName, "", path, false)
+}
+
+func (d *Deps) openInputFile(flagName, hint, path string, followSymlinks bool) (*os.File, error) {
 	workingDir, err := d.Getwd()
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", flagName, err)
@@ -79,7 +89,7 @@ func (d *Deps) OpenMessageFile(flagName, hint, path string, followSymlinks bool)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", flagName, err)
 	}
-	if messageFileNeedsWarning(workingDir, absolute, openPath, followSymlinks) {
+	if hint != "" && messageFileNeedsWarning(workingDir, absolute, openPath, followSymlinks) {
 		fmt.Fprintf(d.IO.ErrOut, "Warning: %s outside the working directory or through a symlink is deprecated and will be refused in a future release; %s\n", flagName, hint)
 	}
 	return file, nil

@@ -836,6 +836,17 @@ func (c *Client) DeleteResolutionCenterDraftMessage(ctx context.Context, draftID
 	return err
 }
 
+// DeleteResolutionCenterDraftAttachment removes one staged file from a draft.
+// The caller first verifies the attachment belongs to the selected unsent draft.
+func (c *Client) DeleteResolutionCenterDraftAttachment(ctx context.Context, attachmentID string) error {
+	attachmentID = strings.TrimSpace(attachmentID)
+	if attachmentID == "" || attachmentID == "." || attachmentID == ".." {
+		return fmt.Errorf("a valid attachment id is required")
+	}
+	_, err := c.doRequestBase(ctx, c.baseURL, http.MethodDelete, "/"+reviewMessageAttachmentType+"/"+url.PathEscape(attachmentID), nil, reviewAttachmentRequestHeaders())
+	return err
+}
+
 // SendResolutionCenterDraftMessage publishes a draft as a Resolution Center
 // message. The response must contain the created message resource and ID so a
 // caller can re-read and verify it. This method never retries because a failed
@@ -1042,7 +1053,7 @@ func attachmentFromResource(resource jsonAPIResource, includeURL bool) ReviewAtt
 	attachment := ReviewAttachment{
 		AttachmentID:       strings.TrimSpace(resource.ID),
 		SourceType:         strings.TrimSpace(resource.Type),
-		FileName:           stringAttr(resource.Attributes, "fileName"),
+		FileName:           stringAttrPreserveWhitespace(resource.Attributes, "fileName"),
 		FileSize:           int64Attr(resource.Attributes, "fileSize"),
 		AssetDeliveryState: stringAttr(resource.Attributes, "assetDeliveryState"),
 		Downloadable:       strings.TrimSpace(downloadURL) != "",
